@@ -1,13 +1,39 @@
 #!/bin/bash
-
-pkill -9 sglang
-sleep 3
-ray stop --force
-pkill -9 ray
-pkill -9 python
-sleep 3
-pkill -9 ray
-pkill -9 python
+# Stage 3 (student distillation), math (ReTool) — ReOPD.
+#
+# The student trains on **replayed teacher prefixes** instead of rolling out in
+# the environment: it generates exactly one turn per sample and makes zero tool
+# calls (TOOL_SANDBOX_MAX_TURNS=1, TOOL_SANDBOX_MAX_TOOL_CALLS=0), while the
+# teacher supplies per-token logprobs for the reverse-KL OPD loss.
+#
+# This single entry point:
+#   1. Serves the stage-2 GRPO teacher with SGLang on TEACHER_GPUS.
+#   2. Trains the student (initialized from the stage-1 cold start) on the
+#      prefix pool, on STUDENT_GPUS.
+#   3. Shuts the teacher down on exit.
+#
+# Teacher     = the *_SFT-RL checkpoint from teacher_grpo_math.sh (HF format).
+# Student     = the *_SFT cold-start checkpoint (HF_CHECKPOINT + REF_LOAD).
+# PROMPT_DATA = the replayed-prefix pool, either built with
+#               data/build_prefix_pool_math.py or downloaded:
+#                 hf download baohao/Math_Qwen3-4B-Instruct-2507_SFT-RL_Prefix \
+#                     --repo-type dataset --local-dir /path/to/pool
+#
+# Presets (same as the OPD baseline):
+#   TEACHER=qwen3-4b|qwen3-8b  -> served TP1 DP4 ; qwen3-30b -> TP2 DP2
+#   STUDENT=qwen3-4b           -> qwen3-4B-Instruct-2507.sh, no optimizer offload
+#   STUDENT=qwen3-8b           -> qwen3-8B.sh, optimizer offload on
+#
+# Usage:
+#   TEACHER=qwen3-4b STUDENT=qwen3-4b \
+#   TEACHER_MODEL_PATH=/path/to/teacher_sft_rl_hf \
+#   HF_CHECKPOINT=/path/to/student_sft_hf \
+#   REF_LOAD=/path/to/student_sft_torch_dist \
+#   PROMPT_DATA=/path/to/math_prefix_pool.jsonl \
+#   SAVE_DIR=/path/to/student_run \
+#       bash scripts/train/reopd_math.sh
+#
+# GPUs: teacher on TEACHER_GPUS (default 4-7), student on STUDENT_GPUS (0-3).
 
 set -ex
 
@@ -31,23 +57,21 @@ fi
 echo "HAS_NVLINK: $HAS_NVLINK (detected $NVLINK_COUNT NVLink references)"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-RELEASE_DIR="$(cd -- "${SCRIPT_DIR}/.." &>/dev/null && pwd)"
-REPO_DIR="$(cd -- "${RELEASE_DIR}/.." &>/dev/null && pwd)"
+REPO_DIR="$(cd -- "${SCRIPT_DIR}/../.." &>/dev/null && pwd)"
+RELEASE_DIR="${REPO_DIR}/train"
 SRC_DIR="${RELEASE_DIR}/src"
 SLIME_DIR="${REPO_DIR}/third_party/slime"
-MEGATRON_ROOT="${MEGATRON_ROOT:-/opt/Megatron-LM}"
+MEGATRON_ROOT="${MEGATRON_ROOT:-/root/Megatron-LM}"
 
-RETOOL_MODEL_DIR=${RETOOL_MODEL_DIR:-/root/experiments/00_single_env/retool}
-SEARCH_R1_MODEL_DIR=${SEARCH_R1_MODEL_DIR:-/root/experiments/00_single_env/search_r1}
-BOTH_MODEL_DIR=${BOTH_MODEL_DIR:-/root/experiments/00_single_env/both}
+# --- Student: initialized from the stage-1 cold start -----------------------
+HF_CHECKPOINT=${HF_CHECKPOINT:?"set HF_CHECKPOINT to the cold-start (_SFT) HF checkpoint"}
+REF_LOAD=${REF_LOAD:?"set REF_LOAD to the cold-start (_SFT) torch_dist checkpoint"}
+SAVE_DIR=${SAVE_DIR:?"set SAVE_DIR to the student output dir"}
+ROLLOUT_DEBUG_DIR=${ROLLOUT_DEBUG_DIR:-${SAVE_DIR}/rollout_debug}
 
-HF_CHECKPOINT=${HF_CHECKPOINT:-${BOTH_MODEL_DIR}/Qwen3-4B-Instruct-2507-SFT/iter_0000185/hf}
-REF_LOAD=${REF_LOAD:-${BOTH_MODEL_DIR}/Qwen3-4B-Instruct-2507-SFT/iter_0000185/torch_dist}
-SAVE_DIR=${SAVE_DIR:-${BOTH_MODEL_DIR}/Qwen3-4B-Instruct-2507-SFT-RL-to-Qwen3-4B-Instruct-2507-SFT-mixed-two-file-retool1searchr10}
-ROLLOUT_DEBUG_DIR=${SAVE_DIR}/rollout_debug
-
-RETOOL_PROMPT_DATA=${RETOOL_PROMPT_DATA:-${RETOOL_MODEL_DIR}/data/dapo-math-6.4k/dapo-math-6.4k.jsonl}
-SEARCH_R1_PROMPT_DATA=${SEARCH_R1_PROMPT_DATA:-${SEARCH_R1_MODEL_DIR}/data/nq_hotpotqa_train/train_reformat_6.5k.parquet}
+# --- Data: the same prompt file the teacher was RL'd on in stage 2 -----------
+RETOOL_PROMPT_DATA=${PROMPT_DATA:-${RETOOL_PROMPT_DATA:?"set PROMPT_DATA to the replayed-prefix pool (see data/build_prefix_pool_math.py)"}}
+SEARCH_R1_PROMPT_DATA=${SEARCH_R1_PROMPT_DATA:-}
 
 RETOOL_INPUT_KEY=${RETOOL_INPUT_KEY:-prompt}
 RETOOL_LABEL_KEY=${RETOOL_LABEL_KEY:-label}
@@ -61,8 +85,7 @@ SEARCH_R1_METADATA_KEY=${SEARCH_R1_METADATA_KEY:-metadata}
 #   retool,search-r1,search-r1   -> roughly 1:2
 MIXED_TASK_ORDER=${MIXED_TASK_ORDER:-retool}
 
-rm -rf "${SAVE_DIR}"
-mkdir -p "${ROLLOUT_DEBUG_DIR}"
+mkdir -p "${SAVE_DIR}" "${ROLLOUT_DEBUG_DIR}"
 
 launch_teacher() {
    local name="$1"
@@ -115,13 +138,25 @@ TEACHER_IP="${TEACHER_IP:-127.0.0.1}"
 START_RETOOL_TEACHER=${START_RETOOL_TEACHER:-1}
 START_SEARCH_R1_TEACHER=${START_SEARCH_R1_TEACHER:-0}
 
-RETOOL_TEACHER_MODEL_PATH=${RETOOL_TEACHER_MODEL_PATH:-${RETOOL_MODEL_DIR}/Qwen3-4B-Instruct-2507-SFT-RL/iter_0000199/hf}
+# The stage-2 GRPO teacher (HF format), served with SGLang.
+RETOOL_TEACHER_MODEL_PATH=${TEACHER_MODEL_PATH:-${RETOOL_TEACHER_MODEL_PATH:?"set TEACHER_MODEL_PATH to the GRPO teacher (_SFT-RL) HF checkpoint"}}
 RETOOL_TEACHER_GPUS=${RETOOL_TEACHER_GPUS:-4,5,6,7}
 RETOOL_TEACHER_PORT=${RETOOL_TEACHER_PORT:-13141}
-RETOOL_TEACHER_TP=${RETOOL_TEACHER_TP:-1}
-RETOOL_TEACHER_DP=${RETOOL_TEACHER_DP:-4}
+# --- TEACHER preset: sets the SGLang parallelism for the served teacher -----
+# The teacher occupies TEACHER_GPUS (default 4-7), so TP*DP must equal 4.
+TEACHER=${TEACHER:-qwen3-4b}
+case "${TEACHER}" in
+    qwen3-4b|qwen3-8b) _TTP=1; _TDP=4 ;;   # dense teachers
+    qwen3-30b)         _TTP=2; _TDP=2 ;;   # 30B-A3B MoE teacher
+    *)
+        echo "Unknown TEACHER='${TEACHER}'. Use qwen3-4b, qwen3-8b, or qwen3-30b" >&2
+        echo "(or set RETOOL_TEACHER_TP / RETOOL_TEACHER_DP explicitly)." >&2
+        exit 1 ;;
+esac
+RETOOL_TEACHER_TP=${RETOOL_TEACHER_TP:-${_TTP}}
+RETOOL_TEACHER_DP=${RETOOL_TEACHER_DP:-${_TDP}}
 
-SEARCH_R1_TEACHER_MODEL_PATH=${SEARCH_R1_TEACHER_MODEL_PATH:-${SEARCH_R1_MODEL_DIR}/Qwen3-4B-Instruct-2507-SFT-RL/iter_0000199/hf}
+SEARCH_R1_TEACHER_MODEL_PATH=${SEARCH_R1_TEACHER_MODEL_PATH:-}
 SEARCH_R1_TEACHER_GPUS=${SEARCH_R1_TEACHER_GPUS:-7}
 SEARCH_R1_TEACHER_PORT=${SEARCH_R1_TEACHER_PORT:-13142}
 SEARCH_R1_TEACHER_TP=${SEARCH_R1_TEACHER_TP:-1}
@@ -149,10 +184,10 @@ if [ "${START_RETOOL_TEACHER}" = "1" ]; then
          "${RETOOL_TEACHER_PORT}" \
          "${RETOOL_TEACHER_TP}" \
          "${RETOOL_TEACHER_DP}" \
-         "${RETOOL_TEACHER_MEM_FRACTION_STATIC:-0.85}" \
-         "${RETOOL_TEACHER_MAX_RUNNING_REQUESTS:-128}" \
-         "${RETOOL_TEACHER_SCHEDULE_CONSERVATIVENESS:-0.3}" \
-         "${RETOOL_TEACHER_MAX_TOTAL_TOKENS:-}" \
+         "${RETOOL_TEACHER_MEM_FRACTION_STATIC:-0.8}" \
+         "${RETOOL_TEACHER_MAX_RUNNING_REQUESTS:-256}" \
+         "${RETOOL_TEACHER_SCHEDULE_CONSERVATIVENESS:-0.5}" \
+         "${RETOOL_TEACHER_MAX_TOTAL_TOKENS:-32000}" \
          "${RETOOL_TEACHER_EXTRA_ARGS:-}"
    )
    RETOOL_TEACHER_PID="${RETOOL_LAUNCH_INFO%%:*}"
@@ -208,7 +243,18 @@ fi
 
 sleep 10
 
-MODEL_CONFIG=${MODEL_CONFIG:-"${SLIME_DIR}/scripts/models/qwen3-4B.sh"}
+# --- STUDENT preset: model config + optimizer offload ----------------------
+STUDENT=${STUDENT:-qwen3-4b}
+case "${STUDENT}" in
+    qwen3-4b) _SCONFIG="qwen3-4B-Instruct-2507.sh"; _SOFFLOAD=0; _SROTARY=5000000 ;;
+    qwen3-8b) _SCONFIG="qwen3-8B.sh";               _SOFFLOAD=1; _SROTARY=1000000 ;;
+    *)
+        echo "Unknown STUDENT='${STUDENT}'. Use qwen3-4b or qwen3-8b" >&2
+        echo "(or set MODEL_CONFIG / OPTIMIZER_OFFLOAD explicitly)." >&2
+        exit 1 ;;
+esac
+MODEL_CONFIG=${MODEL_CONFIG:-"${REPO_DIR}/scripts/models/${_SCONFIG}"}
+OPTIMIZER_OFFLOAD=${OPTIMIZER_OFFLOAD:-${_SOFFLOAD}}
 source "${MODEL_CONFIG}"
 
 CKPT_ARGS=(
@@ -217,7 +263,7 @@ CKPT_ARGS=(
    --save "${SAVE_DIR}"
    --load "${SAVE_DIR}"
    --save-interval "${SAVE_INTERVAL:-20}"
-   --rotary-base "${ROTARY_BASE:-5000000}"
+   --rotary-base "${ROTARY_BASE:-${_SROTARY}}"
 )
 
 ROLLOUT_ARGS=(
@@ -230,7 +276,8 @@ ROLLOUT_ARGS=(
    --num-rollout "${NUM_ROLLOUT:-200}"
    --rollout-batch-size "${ROLLOUT_BATCH_SIZE:-256}"
    --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT:-1}"
-   --rollout-max-response-len "${ROLLOUT_MAX_RESPONSE_LEN:-8192}"
+   --rollout-max-response-len "${ROLLOUT_MAX_RESPONSE_LEN:-4096}"
+   --rollout-max-context-len "${ROLLOUT_MAX_CONTEXT_LEN:-8192}"
    --rollout-temperature "${ROLLOUT_TEMPERATURE:-1}"
    --global-batch-size "${GLOBAL_BATCH_SIZE:-256}"
    --balance-data
@@ -250,7 +297,7 @@ PERF_ARGS=(
    --recompute-method uniform
    --recompute-num-layers 1
    --use-dynamic-batch-size
-   --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-16400}"
+   --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU:-16384}"
 )
 
 GRPO_ARGS=(
@@ -274,6 +321,13 @@ OPTIMIZER_ARGS=(
    --adam-beta1 0.9
    --adam-beta2 0.98
 )
+if [ "${OPTIMIZER_OFFLOAD}" = "1" ]; then
+   OPTIMIZER_ARGS+=(
+      --optimizer-cpu-offload
+      --overlap-cpu-optimizer-d2h-h2d
+      --use-precision-aware-optimizer
+   )
+fi
 
 SGLANG_ARGS=(
    --rollout-num-gpus-per-engine "${ROLLOUT_NUM_GPUS_PER_ENGINE:-1}"
@@ -319,9 +373,11 @@ fi
 export CUDA_VISIBLE_DEVICES=${STUDENT_GPUS:-0,1,2,3}
 export MASTER_ADDR=${MASTER_ADDR:-"127.0.0.1"}
 export TOOL_SANDBOX_BACKEND=${TOOL_SANDBOX_BACKEND:-subprocess}
-export TOOL_SANDBOX_CONCURRENCY=${TOOL_SANDBOX_CONCURRENCY:-64}
-export TOOL_SANDBOX_MAX_TURNS=${TOOL_SANDBOX_MAX_TURNS:-16}
-export TOOL_SANDBOX_MAX_TOOL_CALLS=${TOOL_SANDBOX_MAX_TOOL_CALLS:-16}
+export TOOL_SANDBOX_CONCURRENCY=${TOOL_SANDBOX_CONCURRENCY:-128}
+# ReOPD: the student answers the replayed prefix in a single turn and never
+# touches the environment — this is the "zero tool calls" setting from the paper.
+export TOOL_SANDBOX_MAX_TURNS=${TOOL_SANDBOX_MAX_TURNS:-1}
+export TOOL_SANDBOX_MAX_TOOL_CALLS=${TOOL_SANDBOX_MAX_TOOL_CALLS:-0}
 export TOOL_SANDBOX_JUPYTER_TIMEOUT=${TOOL_SANDBOX_JUPYTER_TIMEOUT:-300}
 export SEARCH_URL=${SEARCH_URL:-"http://127.0.0.1:8000/retrieve"} #,http://127.0.0.1:8001/retrieve"}
 export SEARCH_R1_MAX_TURNS=${SEARCH_R1_MAX_TURNS:-4}

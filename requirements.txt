@@ -4,6 +4,8 @@
 aiohttp>=3.9.0
 chardet>=5.0.0
 datasets>=2.18.0
+# `hf download` CLI used throughout the READMEs (>=0.34 ships the `hf` entrypoint)
+huggingface_hub>=0.34.0
 ipykernel>=6.0.0
 jinja2>=3.0.0
 jupyter_client>=8.0.0

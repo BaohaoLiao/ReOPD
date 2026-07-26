@@ -29,7 +29,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Evaluate an HF model on AIME-2024 against an already-running SGLang server. "
-            "Start the server with eval/math/sglang_serve.sh first."
+            "scripts/eval/math.sh starts it automatically."
         )
     )
     parser.add_argument("-n", "--num-samples", type=int, default=1, help="Number of traces to sample per prompt")

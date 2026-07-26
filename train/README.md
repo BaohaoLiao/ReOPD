@@ -1,6 +1,12 @@
-# Retool + Search-R1 Multi-Teacher OPD
+# Training reference
 
-This release trains one student model on a mixture of Retool math/code prompts and Search-R1 retrieval QA prompts. Each sample carries `metadata.task`; the rollout, reward, and frozen teacher used for OPD are routed by that task.
+Reference for the training code in `train/src/` and every environment variable the
+run scripts read. For the step-by-step walkthroughs start with the guides instead:
+[math](../README.md#-training) · [search](../docs/search.md#-training) ·
+[multi-environment](../docs/multi_env.md#-training).
+
+All four stages go through the same slime/GRPO trainer. Distillation stages route
+per sample by `metadata.task`:
 
 - `metadata.task == "retool"` uses Retool-style tool rollouts, Math-DAPO reward, and the Retool teacher.
 - `metadata.task == "search-r1"` uses Search-R1 search rollouts, exact-match QA reward, and the Search-R1 teacher.
@@ -14,11 +20,6 @@ train/
   requirements.txt                  # Extra Python dependencies for this release folder
   configs/
     sglang_multiteacher.example.yaml
-  scripts/
-    run_multiteacher_opd.sh
-    run_mixed_two_file_external_teachers_opd.sh
-    run_multiteacher_opd_both.sh
-    run_multiteacher_opd_v1.sh
   src/
     generate_with_multiteacher_opd.py
     generate_with_retool.py
@@ -29,9 +30,24 @@ train/
     local_search_server.py
     qa_em_format.py
     tool_sandbox.py
+
+# Run scripts live at the repo root:
+scripts/train/
+  convert_hf_to_torch_dist.sh       # HF -> Megatron torch_dist
+  convert_torch_dist_to_hf.sh       # Megatron torch_dist -> HF
+  convert_all_to_torch_dist.sh      # all paper base models at once
+  cold_start.sh                     # 1. cold start (SFT), all environments
+  teacher_grpo_math.sh              # 2. teacher GRPO, math
+  teacher_grpo_search.sh            # 2. teacher GRPO, search (starts retrievers)
+  reopd_math.sh                     # 3. ReOPD, math
+  reopd_search.sh                   # 3. ReOPD, search
+  reopd_both.sh                     # 3. ReOPD, math + search jointly
+  opd_math.sh                       # 4. OPD baseline, math
+  opd_search.sh                     # 4. OPD baseline, search
+  opd_both.sh                       # 4. OPD baseline, math + search jointly
 ```
 
-`scripts/` automatically adds `src/` to `PYTHONPATH`, so the slime custom hook names remain:
+`scripts/train/` automatically adds `src/` to `PYTHONPATH`, so the slime custom hook names remain:
 
 ```text
 generate_with_multiteacher_opd.generate
@@ -156,6 +172,10 @@ cp train/configs/sglang_multiteacher.example.yaml \
 export SGLANG_CONFIG=/path/to/ReOPD/train/configs/sglang_multiteacher.yaml
 ```
 
+`reopd_both.sh` does this for you: give it `RETOOL_TEACHER_MODEL_PATH` and
+`SEARCH_R1_TEACHER_MODEL_PATH` and it renders the config into `SAVE_DIR`. The
+models in the config must sum to `--rollout-num-gpus` (slime asserts this).
+
 The default frozen model names are:
 
 - `retool_teacher`
@@ -169,53 +189,29 @@ You can also provide a JSON map:
 export MULTITEACHER_OPD_TEACHER_URLS='{"retool":"http://host:13141/generate","search-r1":"http://host:13142/generate"}'
 ```
 
-## Run Training
-
-The most portable entry point is `scripts/run_multiteacher_opd.sh`. It does not start teacher servers for you.
-
-### Pre-combined Data
-
-```bash
-export HF_CHECKPOINT=/path/to/student_hf
-export REF_LOAD=/path/to/student_torch_dist
-export SAVE_DIR=/path/to/output_run
-export PROMPT_DATA=/path/to/retool_search_mixed.jsonl
-
-export SEARCH_URL=http://127.0.0.1:8000/retrieve
-export RETOOL_TEACHER_URL=http://127.0.0.1:13141/generate
-export SEARCH_R1_TEACHER_URL=http://127.0.0.1:13142/generate
-
-bash train/scripts/run_multiteacher_opd.sh
-```
-
-### Two-file Runtime Mixing
-
-```bash
-export HF_CHECKPOINT=/path/to/student_hf
-export REF_LOAD=/path/to/student_torch_dist
-export SAVE_DIR=/path/to/output_run
-
-export RETOOL_PROMPT_DATA=/path/to/dapo-math.jsonl
-export SEARCH_R1_PROMPT_DATA=/path/to/nq_hotpotqa_train.parquet
-export MIXED_TASK_ORDER=retool,search-r1
-
-export SEARCH_URL=http://127.0.0.1:8000/retrieve
-export RETOOL_TEACHER_URL=http://127.0.0.1:13141/generate
-export SEARCH_R1_TEACHER_URL=http://127.0.0.1:13142/generate
-
-bash train/scripts/run_multiteacher_opd.sh
-```
-
 ## Script Reference
 
-| Script | Use case | Notes |
-| --- | --- | --- |
-| `scripts/run_multiteacher_opd.sh` | Recommended portable runner | Supports pre-combined data or two-file runtime mixing. Requires external teachers or `SGLANG_CONFIG`. |
-| `scripts/run_mixed_two_file_external_teachers_opd.sh` | Cluster-style 1:1 two-task run with teacher launch | Starts both SGLang teachers, uses two-file data, defaults to task reward enabled. Removes `SAVE_DIR` before running. |
-| `scripts/run_multiteacher_opd_both.sh` | Cluster-style two-task OPD run | Starts both teachers with asymmetric GPU defaults, defaults to pure OPD task reward disabled. Kills existing `sglang`, `ray`, and `python` processes and removes `SAVE_DIR`. |
-| `scripts/run_multiteacher_opd_v1.sh` | Retool-only ablation through multi-teacher code | Starts only the Retool teacher, sets `MIXED_TASK_ORDER=retool`, defaults to pure OPD. Kills existing `sglang`, `ray`, and `python` processes and removes `SAVE_DIR`. |
+Every script validates its inputs on startup and exits with a message naming any
+variable you forgot, so a missing path fails in seconds rather than after model
+loading. Stage numbers match the protocol in the guides.
 
-Before running the cluster-style scripts, override the default `/root/experiments/...` paths to match your directory layout.
+| Stage | Script | Required variables | Notes |
+| --- | --- | --- | --- |
+| — | `convert_all_to_torch_dist.sh` | at least one of `QWEN3_4B_HF` / `QWEN3_8B_HF` / `QWEN3_30B_HF` | Converts the paper's base models to torch_dist; copies the non-thinking tokenizer to Qwen3-8B-Base. |
+| — | `convert_hf_to_torch_dist.sh` | `HF_CHECKPOINT`, `SAVE` | Single checkpoint, either direction of the stage-2 round trip. `MODEL_CONFIG` must match the model. |
+| — | `convert_torch_dist_to_hf.sh` | `INPUT_DIR`, `OUTPUT_DIR`, `ORIGIN_HF_DIR` | Reads the architecture from `common.pt`, so it needs no `MODEL_CONFIG`. |
+| 1 | `cold_start.sh` | `HF_CHECKPOINT`, `REF_LOAD`, `PROMPT_DATA`, `SAVE_DIR` | Shared by all three environments — only the data differs. `MODEL` preset picks config/TP/EP/offload. 3 epochs. |
+| 2 | `teacher_grpo_math.sh` | `HF_CHECKPOINT`, `REF_LOAD`, `PROMPT_DATA`, `SAVE_DIR` | Serves nothing; rollouts land in `SAVE_DIR/rollout_debug/` and become the prefix pool. |
+| 2 | `teacher_grpo_search.sh` | same | Also starts the two retrievers and enables TIS (`USE_TIS=0` to disable). |
+| **3** | **`reopd_math.sh`** | `TEACHER_MODEL_PATH`, `HF_CHECKPOINT`, `REF_LOAD`, `SAVE_DIR` | **The paper's method.** Prefix pool as `PROMPT_DATA`; one turn, zero tool calls. Serves the Retool teacher. |
+| **3** | **`reopd_search.sh`** | same + `DATA_DIR` | Prefix pool; `SEARCH_R1_MAX_TURNS=1`. Starts retrievers + teacher. |
+| **3** | **`reopd_both.sh`** | `RETOOL_TEACHER_MODEL_PATH`, `SEARCH_R1_TEACHER_MODEL_PATH` (or `SGLANG_CONFIG`), `HF_CHECKPOINT`, `REF_LOAD`, `PROMPT_DATA`, `SAVE_DIR` | One merged pool; both teachers are frozen models in `--sglang-config` (actor 4 GPUs + 2 + 2). Retrievers must already be running. |
+| 4 | `opd_math.sh` | `TEACHER_MODEL_PATH`, `HF_CHECKPOINT`, `REF_LOAD`, `SAVE_DIR` | Online baseline. `MIXED_TASK_ORDER=retool`, up to 16 turns. Teacher on `TEACHER_GPUS`, student on `STUDENT_GPUS`. |
+| 4 | `opd_search.sh` | same + `DATA_DIR` | Online baseline. Starts retrievers; `MIXED_TASK_ORDER=search-r1`. |
+| 4 | `opd_both.sh` | both teacher paths, `RETOOL_PROMPT_DATA`, `SEARCH_R1_PROMPT_DATA`, `HF_CHECKPOINT`, `REF_LOAD`, `SAVE_DIR` | Online baseline. Serves both teachers (GPUs 4,5 and 6,7), mixes the two prompt files 1:1. |
+
+All of them resume from `SAVE_DIR` via `--load`. The two multi-environment scripts
+accept `CLEAN_SAVE_DIR=1` to wipe it first; nothing is deleted by default.
 
 ## Important Environment Variables
 
@@ -224,21 +220,25 @@ Before running the cluster-style scripts, override the default `/root/experiment
 | `HF_CHECKPOINT` | script-specific | Student Hugging Face checkpoint used by rollout and tokenizer loading. |
 | `REF_LOAD` | script-specific | Torch-dist checkpoint loaded by Megatron/slime. |
 | `SAVE_DIR` | script-specific | Output directory for checkpoints, logs, rollout state, and debug rollout dumps. |
-| `MODEL_CONFIG` | `${SLIME_DIR}/scripts/models/qwen3-4B.sh` | slime model argument file to source. |
-| `PROMPT_DATA` | `/root/data/retool_search_mixed.jsonl` in portable script | Pre-combined mixed JSONL input. |
-| `RETOOL_PROMPT_DATA` | empty or script-specific | Retool input file for runtime mixing. |
-| `SEARCH_R1_PROMPT_DATA` | empty or script-specific | Search-R1 input file for runtime mixing. |
+| `MODEL_CONFIG` | derived from `MODEL` / `STUDENT` | Model argument file to source (configs live in `scripts/models/`). Set it only to override the preset. |
+| `PROMPT_DATA` | required | Prompt file: the RL prompts for stages 1, 2 and 4; the replayed-prefix pool for stage 3. |
+| `RETOOL_PROMPT_DATA` | required by `opd_both.sh` | Math input file for two-file runtime mixing. |
+| `SEARCH_R1_PROMPT_DATA` | required by `opd_both.sh` | Search input file for two-file runtime mixing. |
 | `MIXED_TASK_ORDER` | `retool,search-r1` | Runtime mixing order and ratio. |
 | `SEARCH_URL` | `http://127.0.0.1:8000/retrieve` | Local retrieval endpoint or comma-separated endpoints. |
 | `RETOOL_TEACHER_URL` | empty or launched URL | Retool teacher `/generate` endpoint. |
 | `SEARCH_R1_TEACHER_URL` | empty or launched URL | Search-R1 teacher `/generate` endpoint. |
-| `MULTITEACHER_OPD_USE_TASK_REWARD` | `1` in portable script | `1` trains on task reward plus OPD; `0` logs task reward but returns zero train reward for pure OPD. |
+| `MULTITEACHER_OPD_USE_TASK_REWARD` | `0` in all released scripts | `1` trains on task reward plus OPD; `0` logs task reward but returns zero train reward for pure OPD (what the paper uses). |
 | `MULTITEACHER_OPD_RETOOL_MAX_INFLIGHT` | global teacher limit | Retool teacher request concurrency cap. |
 | `MULTITEACHER_OPD_SEARCH_R1_MAX_INFLIGHT` | global teacher limit | Search-R1 teacher request concurrency cap. |
 | `MULTITEACHER_OPD_TEACHER_*_TIMEOUT` | see source | Teacher request, connect, socket-read, total-budget, and retry controls. |
 | `TOOL_SANDBOX_BACKEND` | `subprocess` | Retool code execution backend. Use `jupyter` only when `jupyter_client` is installed and configured. |
-| `TOOL_SANDBOX_CONCURRENCY` | script-specific | Max concurrent Retool code executions. |
-| `SEARCH_R1_MAX_TURNS` | `4` | Max Search-R1 tool turns. |
+| `TOOL_SANDBOX_CONCURRENCY` | `128` (math) / `64` (multi-env) | Max concurrent Retool code executions. |
+| `TOOL_SANDBOX_MAX_TURNS` | `16` (OPD) / `1` (ReOPD) | Max Retool turns per sample. |
+| `TOOL_SANDBOX_MAX_TOOL_CALLS` | `16` (OPD) / `0` (math ReOPD) | Max Retool tool calls per sample. Zero is what makes ReOPD environment-free. |
+| `MEGATRON_ROOT` | `/root/Megatron-LM` | Megatron-LM checkout added to `PYTHONPATH` (its location in the slime image). |
+| `WANDB_KEY` | unset | Passed through as `--wandb-key` when set; `USE_WANDB=0` disables logging entirely. |
+| `SEARCH_R1_MAX_TURNS` | `4` (OPD) / `1` (ReOPD) | Max Search-R1 tool turns. The ReOPD scripts set 1 — the student answers the replayed prefix in a single turn. |
 | `GENERATE_SAMPLE_TIMEOUT` | `600` | Wall-clock timeout in seconds for one Retool multi-turn rollout sample. |
 
 ## Outputs and Metrics

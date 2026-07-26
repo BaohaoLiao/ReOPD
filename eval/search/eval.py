@@ -1,13 +1,13 @@
 """Evaluate a Search-R1 model against an SGLang server.
 
-Mirrors retool/eval.py: assumes you have already started an SGLang server
-(see eval/search/sglang_serve.sh) AND a local retrieval server (see
-search-r1/local_search_server.py + Search-R1's retrieval_launch.sh).
+Mirrors eval/math/eval.py: assumes an SGLang server AND a local retrieval
+server are running. scripts/eval/search.sh starts both
+automatically.
 
 Run with:
-    bash eval/search/eval.sh
+    bash scripts/eval/search.sh
 or directly:
-    python eval/search/eval.py --model-path ... --dataset .../test.parquet
+    python eval/search/eval.py --model-path ... --dataset baohao/search-test
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Evaluate a Search-R1 model against an already-running SGLang server "
-            "(start it with eval/search/sglang_serve.sh) and an already-running local "
+            "(scripts/eval/search.sh starts it automatically) and a local "
             "retrieval server (Search-R1's retrieval_launch.sh)."
         )
     )
@@ -50,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--model-path", required=True, help="HF model path (used for the chat template + summary)")
     parser.add_argument("--tokenizer-path", default=None, help="Tokenizer path. Defaults to --model-path.")
-    parser.add_argument("--dataset", required=True, help="Search-R1 test parquet (or jsonl/HF dataset name)")
+    parser.add_argument("--dataset", required=True, help="HF dataset name (e.g. baohao/search-test) or local parquet/jsonl")
     parser.add_argument("--split", default="test", help="HF dataset split (only used when --dataset is a HF name)")
     parser.add_argument("--limit", type=int, default=None, help="Evaluate only the first N examples")
     parser.add_argument("--data-source-filter", default=None,
